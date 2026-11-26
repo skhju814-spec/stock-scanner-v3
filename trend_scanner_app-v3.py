@@ -17,13 +17,13 @@ except ImportError:
 # 페이지 기본 설정 (모바일 & 데스크톱 반응형)
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="차트 이론 통합 검색기 v3 (7~15장 통합)",
+    page_title="차트 이론 통합 검색기 v4 (7~15장 + 20일선 돌파)",
     page_icon="📈",
     layout="wide",
 )
 
-st.title("📈 차트 이론 통합 검색기 v3")
-st.caption("7장(추세선) · 8장(추세해석) · 9장(수렴/발산) · 12장(매집봉) · 13장(매매원칙) · 15장(미국주 숏-커버링)")
+st.title("📈 차트 이론 통합 검색기 v4")
+st.caption("4장(20일선 돌파) · 7장(추세선) · 8장(추세해석) · 9장(수렴/발산) · 12장(매집봉) · 13장(매매원칙) · 15장(숏-커버링)")
 
 # ---------------------------------------------------------
 # 프리셋 종목 리스트
@@ -84,7 +84,6 @@ def get_krx_top_tickers(market: str, top_n: int) -> dict:
 def fetch_ohlcv(ticker: str, days: int = 120) -> pd.DataFrame:
     """일봉 데이터 수집 (이평선 계산을 위해 여유 기간 확보 후 슬라이싱)"""
     end_dt = datetime.now() + timedelta(days=1)
-    # 120일 이평선 계산을 위해 최소 260일 이상의 원시 데이터 확보
     fetch_days = max(days + 150, 320)
     start_dt = end_dt - timedelta(days=int(fetch_days * 1.55))
     try:
@@ -99,7 +98,7 @@ def fetch_ohlcv(ticker: str, days: int = 120) -> pd.DataFrame:
         if len(df) < 40:
             return pd.DataFrame()
 
-        # 이동평균선 & RSI 사전 계산 (12장 역배열 / 8장 과매도 판단용)
+        # 이동평균선 & RSI 사전 계산 (4장 이평선 / 12장 역배열 / 8장 과매도 판단용)
         for p in [5, 20, 60, 120]:
             df[f"MA{p}"] = df["Close"].rolling(p).mean()
         delta = df["Close"].diff()
@@ -111,8 +110,6 @@ def fetch_ohlcv(ticker: str, days: int = 120) -> pd.DataFrame:
         return df.tail(days).copy()
     except Exception:
         return pd.DataFrame()
-
-
 
 
 @st.cache_data(ttl=3600)
@@ -141,7 +138,7 @@ def fetch_short_info(ticker: str) -> dict:
 # 7장 최적화: 최외각 꼬리 추세선 + 매물대(Volume Profile) 계산
 # ---------------------------------------------------------
 def compute_volume_profile_levels(df: pd.DataFrame, bins: int = 24):
-    """거래량 집중 매물대(지지/저항 후보 가격대) 상위 3개 산출"""
+    """거래량 집중 매물대(지지/저항 후보 가격대) 산출"""
     prices = (df["High"].values + df["Low"].values + df["Close"].values) / 3.0
     vols = df["Volume"].values
     p_min, p_max = float(np.min(df["Low"].values)), float(np.max(df["High"].values))
@@ -232,13 +229,11 @@ def build_parallel_channel(df: pd.DataFrame, line: dict, mode: str):
     width = max(1e-6, upper_int - lower_int)
     mid_int = (upper_int + lower_int) / 2.0
 
-    # 7장 3/5: 살짝 튀어나간 경우 '보조' 추세선 폭 산출 (채널 폭의 5~25% 범위 내 돌출 시)
     up_overshoot = float(np.max(highs - (slope * x_all + upper_int)))
     lo_overshoot = float(np.max((slope * x_all + lower_int) - lows))
     raw_aux = max(up_overshoot, lo_overshoot, 0.0)
     aux_offset = raw_aux if (0.04 * width <= raw_aux <= 0.25 * width) else 0.0
 
-    # 7장 4/5: 추세 유효 기간 (두 점이 만든 기간의 향후 1배)
     span = p2 - p1
     valid_until = p2 + span
 
@@ -256,9 +251,9 @@ def build_parallel_channel(df: pd.DataFrame, line: dict, mode: str):
 
 
 # ---------------------------------------------------------
-# 7~13장 통합 신호 탐지 & 매매 계획 산출 엔진
+# 4장·7~13장 통합 신호 탐지 & 매매 계획 산출 엔진
 # ---------------------------------------------------------
-def analyze_stock_v2(df: pd.DataFrame, vol_mult: float = 1.5, near_pct: float = 0.04):
+def analyze_stock_v4(df: pd.DataFrame, vol_mult: float = 1.5, near_pct: float = 0.04, ma20_max_gap: float = 0.08):
     n = len(df)
     if n < 45:
         return [], []
@@ -268,6 +263,9 @@ def analyze_stock_v2(df: pd.DataFrame, vol_mult: float = 1.5, near_pct: float = 
     opens = df["Open"].values
     closes = df["Close"].values
     vols = df["Volume"].values
+    ma20 = df["MA20"].values
+    ma60 = df["MA60"].values
+    ma120 = df["MA120"].values
     rsi_now = float(df["RSI14"].iloc[-1]) if not np.isnan(df["RSI14"].iloc[-1]) else 50.0
 
     idx_now = n - 1
@@ -302,6 +300,66 @@ def analyze_stock_v2(df: pd.DataFrame, vol_mult: float = 1.5, near_pct: float = 
             warnings.append("⚠️ 상향 삼각수렴(상삼수) 의심 — 9장 부정적 패턴(하단 이탈 유념)")
 
     # -----------------------------------------------------
+    # ⑧ 20일선 돌파 + 상승 추세 종목 포착
+    # -----------------------------------------------------
+    if not np.isnan(ma20[-1]) and not np.isnan(ma20[-2]) and not np.isnan(ma60[-1]):
+        ma20_now = float(ma20[-1])
+        ma20_prev = float(ma20[-2])
+        ma60_now = float(ma60[-1])
+        ma120_now = float(ma120[-1]) if not np.isnan(ma120[-1]) else ma60_now
+
+        # 1) 상승 추세 판별 (60일선 위 지지 + 정배열/60일선 우상향 또는 하단 추세선 우상향)
+        ma60_rising = (not np.isnan(ma60[-10])) and (ma60_now >= float(ma60[-10]) * 0.995)
+        macro_uptrend = (close_now > ma60_now) and ((ma60_now >= ma120_now * 0.99) or ma60_rising)
+        channel_uptrend = (lower_line is not None) and (lower_line["slope"] > 0)
+        is_uptrend = macro_uptrend or (channel_uptrend and close_now > ma60_now * 0.98)
+
+        # 2) 20일선 기울기 안정성
+        ma20_stable = (not np.isnan(ma20[-5])) and (ma20_now >= float(ma20[-5]) * 0.985)
+
+        # 3) 직전 1~2봉 내 20일선 아래에서 당일 20일선 상향 돌파 + 양봉 + 거래량 동반
+        was_below_ma20 = (closes[-2] <= ma20_prev * 1.002) or (
+            n >= 3 and not np.isnan(ma20[-3]) and closes[-3] <= float(ma20[-3]) and closes[-2] <= ma20_prev * 1.01
+        )
+        crossed_above = (close_now > ma20_now) and (close_now > open_now)
+        gap_pct = (close_now - ma20_now) / (ma20_now + 1e-9)
+        within_gap = 0.0 < gap_pct <= ma20_max_gap
+
+        if is_uptrend and ma20_stable and was_below_ma20 and crossed_above and within_gap and (vol_ratio >= vol_mult):
+            full_aligned = (ma20_now > ma60_now > ma120_now)
+            ch_up = build_parallel_channel(df, lower_line, mode="up") if channel_uptrend else None
+
+            score = min(100.0, 74.0 + min(vol_ratio, 4.0) * 4.0 + (8.0 if full_aligned else 0.0) + (6.0 if channel_uptrend else 0.0))
+
+            if ch_up is not None:
+                t1 = round(max(ch_up["slope"] * idx_now + ch_up["mid_int"], close_now * 1.08), 2)
+                t2 = round(max(ch_up["slope"] * idx_now + ch_up["upper_int"], close_now * 1.16), 2)
+            else:
+                t1 = round(resistances_above[0], 2) if resistances_above else round(close_now * 1.10, 2)
+                t2 = round(resistances_above[1], 2) if len(resistances_above) > 1 else round(close_now * 1.20, 2)
+
+            split2_lvl = round(max(ma20_now, ma60_now), 2)
+            stop_lvl = round(min(low_now, ma20_now) * 0.97, 2)
+
+            align_txt = "이평선 정배열(20>60>120)" if full_aligned else "60일선 위 상승 추세"
+            signals.append({
+                "type": "⑧ 20일선 돌파 상승 추세",
+                "score": round(score, 1),
+                "reason": f"{align_txt} 중 20일선({ma20_now:,.0f}) 양봉 돌파 (이격 +{gap_pct*100:.1f}%, 거래량 {vol_ratio:.1f}배)",
+                "channel": ch_up,
+                "upper_line": None,
+                "lower_line": lower_line if channel_uptrend else None,
+                "ma20_break_idx": idx_now,
+                "plan": {
+                    "entry": close_now,
+                    "split2": split2_lvl,
+                    "stop": stop_lvl,
+                    "target1": t1,
+                    "target2": t2,
+                },
+            })
+
+    # -----------------------------------------------------
     # ① 건강한 상향 추세 하단 접근 (8장)
     # -----------------------------------------------------
     if lower_line and lower_line["slope"] > 0:
@@ -310,12 +368,10 @@ def analyze_stock_v2(df: pd.DataFrame, vol_mult: float = 1.5, near_pct: float = 
         mid_now = ch["slope"] * idx_now + ch["mid_int"]
         upper_now = ch["slope"] * idx_now + ch["upper_int"]
 
-        # 상단 돌파 과열(환희 최고조) 경고 체크
         if close_now > upper_now * 1.01:
             warnings.append("🔥 상향 추세 상단 돌파(환희 구간) — 8장: 신규 진입 자제, 보유자 익절 영역")
 
         if ch["width"] > 0 and lower_now > 0:
-            # 직전 파동 고점이 상단(80% 이상 높이)을 터치했는지 검증 (상단 미터치 = 건강 상실 제외)
             recent_start = max(ch["p2"], n - 35)
             recent_idx = np.arange(recent_start, n)
             rel_heights = (highs[recent_idx] - (ch["slope"] * recent_idx + ch["lower_int"])) / ch["width"]
@@ -354,11 +410,8 @@ def analyze_stock_v2(df: pd.DataFrame, vol_mult: float = 1.5, near_pct: float = 
         lower_tail_ratio = (min(open_now, close_now) - low_now) / candle_range
         upper_tail_ratio = (high_now - max(open_now, close_now)) / candle_range
 
-        # ②-A: 거래량 동반 양봉으로 파란 지붕 돌파
         broke_out = (closes[-2] <= upper_prev * 1.015) and (close_now > upper_now) and is_bullish and (vol_ratio >= vol_mult)
-        # ②-B: 돌파 직전(하단 미터치 + 아랫꼬리 + 거래량)
         near_roof = (0.94 <= close_now / upper_now <= 1.005) and (lower_tail_ratio >= 0.38) and (vol_ratio >= vol_mult)
-        # ②-C: 파란 지붕 윗꼬리 흠집 (눌림목 관찰 대상)
         scratched_roof = (high_now > upper_now) and (close_now <= upper_now) and (upper_tail_ratio >= 0.35) and (vol_ratio >= 1.2)
 
         t1 = resistances_above[0] if resistances_above else close_now * 1.10
@@ -428,7 +481,6 @@ def analyze_stock_v2(df: pd.DataFrame, vol_mult: float = 1.5, near_pct: float = 
         up_now = s_up * idx_now + i_up
         lo_now = s_lo * idx_now + i_lo
 
-        # ③ 고점 수평형 수렴 (고수삼): 상단(-), 하단(+), 매물대 적은 고점권, 65~85% 진행
         if s_up < 0 and s_lo > 0:
             apex_x = (i_lo - i_up) / (s_up - s_lo)
             start_x = min(upper_line["p1"], lower_line["p1"])
@@ -452,7 +504,6 @@ def analyze_stock_v2(df: pd.DataFrame, vol_mult: float = 1.5, near_pct: float = 
                         },
                     })
 
-        # ④ 하향 삼각수렴 (하삼수): 둘 다 음수, 상단이 더 가파름 + 시작 시 거래량 미폭발 & 진행 중 거래량 마름
         if s_up < 0 and s_lo < 0 and s_up < s_lo:
             apex_x = (i_lo - i_up) / (s_up - s_lo)
             start_x = min(upper_line["p1"], lower_line["p1"])
@@ -478,9 +529,7 @@ def analyze_stock_v2(df: pd.DataFrame, vol_mult: float = 1.5, near_pct: float = 
                         },
                     })
 
-        # ⑤ 하향 발산 / 쌍바닥 (하발): 둘 다 음수이면서 하단이 더 가파르거나 최근 쌍바닥 지지 형성
         if s_up < 0 and s_lo < 0 and s_lo < s_up:
-            # 최근 25봉 내 두 저점이 ±3.5% 이내 비슷한 높이(쌍바닥)로 버티는지 확인
             seg_lows = lows[-25:]
             min1_idx = int(np.argmin(seg_lows[:14]))
             min2_idx = 14 + int(np.argmin(seg_lows[14:]))
@@ -501,11 +550,7 @@ def analyze_stock_v2(df: pd.DataFrame, vol_mult: float = 1.5, near_pct: float = 
 
     # -----------------------------------------------------
     # ⑦ 세력의 흔적: 매집봉 탐지 (12장 2/3)
-    # 조건: 이평선 장기 역배열 + 압도적 거래량(>=3배) + 긴 윗꼬리(>=40%) (최근 15거래일 내)
     # -----------------------------------------------------
-    ma20 = df["MA20"].values
-    ma60 = df["MA60"].values
-    ma120 = df["MA120"].values
     lookback = min(15, n - 21)
     found_acc_idx = None
     found_acc_vol_x = 0.0
@@ -545,20 +590,21 @@ def analyze_stock_v2(df: pd.DataFrame, vol_mult: float = 1.5, near_pct: float = 
 
 
 # ---------------------------------------------------------
-# Plotly 인터랙티브 차트 (추세선 + 보조선 + 매물대 + 이평선)
+# Plotly 인터랙티브 차트 (추세선 + 20일선 강조 + 매물대 + RSI)
 # ---------------------------------------------------------
-def plot_trend_chart_v2(df: pd.DataFrame, name: str, ticker: str, sig: dict):
+def plot_trend_chart_v4(df: pd.DataFrame, name: str, ticker: str, sig: dict):
     n = len(df)
     dates = df.index
     x_idx = np.arange(n)
     vp_levels = compute_volume_profile_levels(df)
+    is_ma20_sig = (sig.get("ma20_break_idx") is not None)
 
     fig = make_subplots(
         rows=3, cols=1, shared_xaxes=True,
         vertical_spacing=0.03, row_heights=[0.66, 0.18, 0.16]
     )
 
-    # 1. 캔들 & 주요 이평선
+    # 1. 캔들 & 주요 이평선 (20일선 돌파 조건일 때는 MA20을 굵게 강조)
     fig.add_trace(
         go.Candlestick(
             x=dates, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"],
@@ -567,13 +613,15 @@ def plot_trend_chart_v2(df: pd.DataFrame, name: str, ticker: str, sig: dict):
     )
     for ma_col, color in [("MA20", "#ff9800"), ("MA60", "#4caf50"), ("MA120", "#9c27b0")]:
         if ma_col in df.columns and df[ma_col].notna().any():
+            lw = 2.4 if (ma_col == "MA20" and is_ma20_sig) else 1.1
+            op = 0.95 if (ma_col == "MA20" and is_ma20_sig) else 0.65
             fig.add_trace(
                 go.Scatter(x=dates, y=df[ma_col], mode="lines", name=ma_col,
-                           line=dict(color=color, width=1), opacity=0.65),
+                           line=dict(color=color, width=lw), opacity=op),
                 row=1, col=1,
             )
 
-    # 주요 매물대 수평선 (지지/저항 중첩 시각화)
+    # 주요 매물대 수평선
     for lvl in vp_levels:
         fig.add_hline(y=lvl, line_dash="dot", line_color="rgba(120,120,120,0.45)",
                       line_width=1, row=1, col=1)
@@ -594,7 +642,6 @@ def plot_trend_chart_v2(df: pd.DataFrame, name: str, ticker: str, sig: dict):
         fig.add_trace(go.Scatter(x=dates, y=y_mid, mode="lines", name="추세 중단(1:1)", line=dict(color="gray", width=1.2, dash="dash")), row=1, col=1)
         fig.add_trace(go.Scatter(x=dates, y=y_lo, mode="lines", name="추세 하단", line=dict(color="#2e7d32", width=2.2)), row=1, col=1)
 
-        # 7장 3/5: 보조 추세선 양쪽 대칭 표시
         if ch.get("aux_offset", 0) > 0:
             aux = ch["aux_offset"]
             fig.add_trace(go.Scatter(x=dates, y=y_up + aux, mode="lines", name="상단 보조",
@@ -610,6 +657,16 @@ def plot_trend_chart_v2(df: pd.DataFrame, name: str, ticker: str, sig: dict):
         if l_line:
             fig.add_trace(go.Scatter(x=dates, y=l_line["slope"] * x_idx + l_line["intercept"],
                                      mode="lines", name="패턴 하단", line=dict(color="#2e7d32", width=2.2)), row=1, col=1)
+
+    # 20일선 돌파 마커 표시
+    if is_ma20_sig:
+        bi = sig["ma20_break_idx"]
+        fig.add_trace(go.Scatter(
+            x=[dates[bi]], y=[df["Low"].iloc[bi] * 0.97],
+            mode="markers+text", text=["20일선 돌파"], textposition="bottom center",
+            marker=dict(symbol="triangle-up", size=13, color="#ff6f00"),
+            name="20일선 돌파"
+        ), row=1, col=1)
 
     # 12장 매집봉 위치 마커 표시
     if sig.get("acc_idx") is not None:
@@ -683,6 +740,7 @@ with st.sidebar:
     st.subheader("탐색 민감도")
     vol_mult = st.slider("돌파 최소 거래량 배수 (20일 평균 대비)", 1.1, 3.0, 1.5, 0.1)
     near_pct = st.slider("추세 하단 근접 허용치 (%)", 1.5, 8.0, 4.0, 0.5) / 100.0
+    ma20_max_gap = st.slider("20일선 돌파 시 최대 이격도 (%)", 2.0, 15.0, 8.0, 0.5) / 100.0
 
     st.divider()
     st.subheader("💰 13장 분할 매수 계산기")
@@ -714,7 +772,7 @@ if run_btn:
     data_store = {}
     warn_store = {}
 
-    progress_bar = st.progress(0, text="병렬 데이터 수집 및 7~12장 이론 분석 중...")
+    progress_bar = st.progress(0, text="병렬 데이터 수집 및 4장·7~12장 이론 분석 중...")
     total = len(target_dict)
     completed = 0
 
@@ -723,7 +781,7 @@ if run_btn:
         df = fetch_ohlcv(ticker, days=period_days)
         if df.empty:
             return name, ticker, df, [], []
-        sigs, warns = analyze_stock_v2(df, vol_mult=vol_mult, near_pct=near_pct)
+        sigs, warns = analyze_stock_v4(df, vol_mult=vol_mult, near_pct=near_pct, ma20_max_gap=ma20_max_gap)
         return name, ticker, df, sigs, warns
 
     with ThreadPoolExecutor(max_workers=6) as executor:
@@ -755,18 +813,18 @@ if run_btn:
                         })
 
     progress_bar.empty()
-    st.session_state["scan_results_v2"] = results
-    st.session_state["data_store_v2"] = data_store
-    st.session_state["warn_store_v2"] = warn_store
+    st.session_state["scan_results_v4"] = results
+    st.session_state["data_store_v4"] = data_store
+    st.session_state["warn_store_v4"] = warn_store
 
 
 # ---------------------------------------------------------
 # 결과 출력 및 13장 매매 계획 카드
 # ---------------------------------------------------------
-if "scan_results_v2" in st.session_state:
-    results = st.session_state["scan_results_v2"]
-    data_store = st.session_state["data_store_v2"]
-    warn_store = st.session_state.get("warn_store_v2", {})
+if "scan_results_v4" in st.session_state:
+    results = st.session_state["scan_results_v4"]
+    data_store = st.session_state["data_store_v4"]
+    warn_store = st.session_state.get("warn_store_v4", {})
 
     if not results:
         st.info("현재 조건에 부합하는 종목이 없습니다. 사이드바에서 추세 기간(소/중/대추세)이나 민감도를 조절해 보세요.")
@@ -795,15 +853,13 @@ if "scan_results_v2" in st.session_state:
         sel_df = data_store[sel_ticker]
         sel_sig = sel_row["_sig"]
 
-        # 8~9장 경고 배지 표시
         if sel_ticker in warn_store:
             for w in warn_store[sel_ticker]:
                 st.warning(w)
 
-        fig = plot_trend_chart_v2(sel_df, sel_row["종목명"], sel_ticker, sel_sig)
+        fig = plot_trend_chart_v4(sel_df, sel_row["종목명"], sel_ticker, sel_sig)
         st.plotly_chart(fig, use_container_width=True)
 
-        # 13장 매매 계획 & 분할 매수 비중 카드
         plan = sel_sig["plan"]
         st.markdown("#### 🧭 자동 매매 계획 (13장 원칙: 지지 진입 · 저항 진출 · 시드 20~30% 분할)")
         c1, c2, c3, c4, c5 = st.columns(5)
@@ -813,7 +869,6 @@ if "scan_results_v2" in st.session_state:
         c4.metric("1차 목표(중단)", f"{plan['target1']:,.2f}")
         c5.metric("2차 목표(상단)", f"{plan['target2']:,.2f}")
 
-        # 분할 매수 금액 안내 (최초 진입 시 전체 시드의 25% 기준)
         first_budget = total_seed * 0.25
         if "1 : 1 : 2" in split_mode:
             s1, s2, s3 = first_budget * 0.25, first_budget * 0.25, first_budget * 0.50
@@ -861,16 +916,14 @@ if "scan_results_v2" in st.session_state:
                     use_container_width=True,
                 )
             st.caption("※ 장외/다크풀 공매 비중(50%↑), 대차 가능 수량(0 근접), 대차 이자율(100↑/300↑)은 Fintel 링크에서 바로 확인하세요.")
-
 else:
     st.markdown(
         """
-        ### v2 최적화 핵심 반영 사항 (7~14장 통합)
-        1. **7장 작도 고도화:** 최외각 꼬리 추세선, 상·중·하단 1:1 평행 채널, **양쪽 대칭 보조 추세선(점선)**, 거래량 기반 **주요 매물대 지지·저항선** 자동 표시
-        2. **8장 추세 해석 확장:** 건강한 상향 하단(매물대 지지 중첩 가산점), 파란 지붕 돌파(돌파·직전 아랫꼬리·윗꼬리 흠집 3단계), **⑥ 강하향 과매도(하단 이탈)** 추가
-        3. **9장 패턴 완성:** 고수삼(하단 기울기 우세 가산점), 하삼수(시작 거래량 미폭발 + 진행 중 거래량 마름 검증), **⑤ 하향 발산/쌍바닥** 추가, 부정 패턴(상발/상삼수/환희 과열) 자동 경고
-        4. **12장 세력 매집봉:** 장기 역배열(20<60<120) 바닥권 + 압도적 거래량 + 긴 윗꼬리 캔들 자동 포착 및 차트 마커 표시
-        5. **13장 매매 원칙 & CES 2027 프리셋:** 종목별 손익비·분할 매수 금액 자동 계산기 및 **CES 2027 로봇 관련주** 프리셋·병렬 스캔 속도 최적화 적용
-        6. **15장 숏-커버링 지표 (미국 주식):** 유통주식 대비 공매도 비율(10%/30% 기준 자동 판별), Days to Cover, 공매도 잔고 및 **Fintel 바로가기 버튼** 통합
+        ### v4 핵심 반영 사항 (4장 20일선 돌파 + 7~15장 통합)
+        1. **⑧ 20일선 돌파 상승 추세 (신규):** 60·120일선 상승 추세(정배열 또는 우상향 채널) 속에서 눌림목 후 **20일선을 거래량 동반 양봉으로 돌파**하는 종목 포착 (이격도 과열 필터 및 차트 마커 포함)
+        2. **7장 작도 고도화:** 최외각 꼬리 추세선, 상·중·하단 1:1 평행 채널, 양쪽 대칭 보조 추세선, 주요 매물대 지지·저항선 자동 표시
+        3. **8·9장 추세 & 패턴:** 건강한 상향 하단, 파란 지붕 돌파(3단계), 강하향 과매도, 고수삼·하삼수·하발 및 부정 패턴 자동 경고
+        4. **12장 세력 매집봉 & 13장 매매 원칙:** 장기 역배열 바닥 매집봉 탐지, 종목별 손익비·분할 매수 금액 자동 계산기
+        5. **15장 숏-커버링 지표:** 미국 주식 유통주식 대비 공매도 비율 및 Fintel 상세 지표 바로가기
         """
     )
